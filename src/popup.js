@@ -7,6 +7,8 @@ const RETRY_SECONDS = 15;
 const REQUEST_REPORT_MS = 200;
 const CANCELLED_ERRORS = ['net::ERR_ABORTED', 'NS_BINDING_ABORTED'];
 const LOCALE_SEGMENT = /^\/[a-z]{2}(-[A-Za-z]{2,4})?(?=\/)/;
+// Bulwark sends frame-ancestors 'none' for these, so no frame can show them.
+const NEVER_FRAMED = /^\/(admin|setup)([/?#]|$)/;
 
 function watchLoad(base, frameUrl) {
   const loading = document.getElementById('loading');
@@ -105,6 +107,13 @@ function watchLoad(base, frameUrl) {
   }, requestFilter);
   api.webRequest.onErrorOccurred.addListener((details) => {
     if (isOverlayLoad(details) && !CANCELLED_ERRORS.includes(details.error)) fail();
+  }, requestFilter);
+  // Bulwark's Admin link navigates the frame itself, so send it to a tab. Tabs' own requests don't count.
+  let leaving = false;
+  api.webRequest.onBeforeRequest.addListener((details) => {
+    if (leaving || details.tabId !== -1 || !NEVER_FRAMED.test(pathInApp(details.url))) return;
+    leaving = true;
+    api.tabs.create({ url: details.url }).then(() => window.close());
   }, requestFilter);
 
   // Hidden until loaded, so its blank white page never shows. The report can arrive just after load, so give it a moment.

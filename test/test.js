@@ -968,7 +968,7 @@ const mailMessages = (sent) => sent.filter((m) => m.mail);
   const fromExtension = `${EXTENSION}/popup.html`;
   const openPopup = async (stored = {}, allowed = true) => {
     const elements = {};
-    const popup = { elements, timers: {}, tick: null, revealed: false, loads: 0, hints: [] };
+    const popup = { elements, timers: {}, tick: null, revealed: false, loads: 0, hints: [], tabs: [], closed: false };
     const popupContext = {
       browser: {
         runtime: { sendMessage: async ({ overlayLoad }) => { popup.hints.push(overlayLoad); } },
@@ -977,8 +977,11 @@ const mailMessages = (sent) => sent.filter((m) => m.mail);
         webRequest: {
           onResponseStarted: { addListener: (listener) => { popup.responded = listener; } },
           onErrorOccurred: { addListener: (listener) => { popup.errored = listener; } },
+          onBeforeRequest: { addListener: (listener) => { popup.requested = listener; } },
         },
+        tabs: { create: async ({ url }) => { popup.tabs.push(url); } },
       },
+      window: { close: () => { popup.closed = true; } },
       document: {
         documentElement: { style: { setProperty() {} } },
         getElementById: (id) => (elements[id] ??= {
@@ -1063,6 +1066,23 @@ const mailMessages = (sent) => sent.filter((m) => m.mail);
   assert.strictEqual(popup.src, OVERLAY_URL);
   popup = await openPopup({ popupUrl: `${BASE}/mail/folder/inbox?slot=3` });
   assert.strictEqual(popup.src, `${BASE}/mail/folder/inbox?slot=3`);
+
+  // Bulwark never lets its admin pages be framed, so its Admin link opens a tab and closes the overlay, once.
+  popup = await openPopup();
+  const navigation = (url, tabId = -1) => ({ type: 'sub_frame', url, tabId, originUrl: `${BASE}/en/mail` });
+  popup.requested(navigation(`${BASE}/mail/folder/inbox`));
+  popup.requested(navigation(`${BASE}/administrator`));
+  popup.requested(navigation(`${BASE}/admin`, 7));
+  popup.requested(navigation('https://other.test/admin'));
+  assert.deepStrictEqual(popup.tabs, [], 'mail pages, other addresses and normal tabs stay put');
+  popup.requested(navigation(`${BASE}/admin?section=users`));
+  popup.requested({ type: 'xmlhttprequest', url: `${BASE}/admin?section=users`, tabId: -1, originUrl: `${BASE}/sw.js` });
+  await sleep(0);
+  assert.deepStrictEqual(popup.tabs, [`${BASE}/admin?section=users`]);
+  assert.ok(popup.closed);
+  popup = await openPopup();
+  popup.requested(navigation(`${BASE}/setup`));
+  assert.deepStrictEqual(popup.tabs, [`${BASE}/setup`]);
 
   // No request events at all must still show the mail.
   popup = await openPopup();
