@@ -421,7 +421,7 @@ async function tabPlaysSound(base, tabMayAlert) {
 let lastWiggle = 0;
 let lastSound = 0;
 // A test from the settings page alerts like real mail, but isn't held by a pause and doesn't choose an account.
-async function alertMail({ mail, sound, isActiveAccount, tabMayAlert, inboxUrl, reducedMotion, test }) {
+async function alertMail({ mail, sound, isActiveAccount, tabMayAlert, appLock, inboxUrl, reducedMotion, test }) {
   const options = await getOptions();
   // The saved address, not the message's, so the sound can only come from the Bulwark server.
   const { base } = await api.storage.local.get('base');
@@ -438,7 +438,11 @@ async function alertMail({ mail, sound, isActiveAccount, tabMayAlert, inboxUrl, 
     }
   }
   const icon = await iconUrl();
-  for (const { url, title, message } of notifications(mail, inboxUrl, options.notificationContent)) {
+  // While Bulwark's app lock is on, a notification says nothing about the mail, as Bulwark's own do. Without
+  // the page that took the PIN, an open tab stays unlocked for a while, but a newly opened page asks again.
+  const locked = appLock === 'locked' || (appLock === 'keyless' && !(await api.tabs.query({ url: matchPattern(base, '/*') })).length);
+  const content = locked && options.notificationContent !== 'off' ? 'minimal' : options.notificationContent;
+  for (const { url, title, message } of notifications(mail, inboxUrl, content)) {
     // The id carries the link, so a click still works after this worker restarts.
     api.notifications.create(url, { type: 'basic', iconUrl: icon, title, message });
   }
@@ -466,7 +470,7 @@ function handleMessage(msg) {
   if (msg.mail) alertMail(msg);
   if (msg.accounts) rememberAccounts(msg.accounts);
   if (msg.clearNotifications) clearNotifications(msg.clearNotifications);
-  if (msg.overlayLoad === 'ok') clearNotifications();
+  if (msg.overlayLoad === 'ok' || msg.appLockedNow) clearNotifications();
 }
 
 api.runtime.onMessage.addListener(handleMessage);

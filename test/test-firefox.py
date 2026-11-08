@@ -71,7 +71,11 @@ class FakeServer(http.server.BaseHTTPRequestHandler):
                 'authMode': LOGIN_METHOD, 'rememberMe': True,
             }
             registry = json.dumps({'state': {'activeAccountId': 'login-1', 'accounts': [account]}})
-            page = f"<!doctype html><script>localStorage.setItem('account-registry', {json.dumps(registry)})</script><button>x</button>"
+            # Bulwark 1.21's app lock, unlocked by this tab, which holds the key's lock and stays open: mail must show.
+            app_lock = json.dumps({'on': True, 'locked': False})
+            page = (f"<!doctype html><script>localStorage.setItem('account-registry', {json.dumps(registry)});"
+                    f"localStorage.setItem('bulwark-app-lock', {json.dumps(app_lock)});"
+                    "navigator.locks.request('bulwark-app-lock-holder', () => new Promise(() => {}))</script><button>x</button>")
             return self.reply(200, page, 'text/html')
         if path == '/app/api/version':
             log.append(f'{self.command} {path}')
@@ -294,6 +298,10 @@ def failures(locks_during_token_request):
         found.append('no new mail alert was sent')
     if rules.get('notify') != 'never' and sum('mail' in message for message in messages) <= state['alerts_before_reload']:
         found.append('no alert for mail that arrived while the add-on was away')
+    if any(message.get('appLock') != 'unlocked' for message in messages if 'mail' in message):
+        found.append('the bridge did not see the app lock unlocked with the key\'s lock held')
+    if any(message.get('notification') == 'New mail' for message in messages):
+        found.append('mail was hidden as if Bulwark were locked, with the unlocked tab open')
     if rules.get('notify') == 'never' and any('mail' in message for message in messages):
         found.append('an alert was sent despite the never rule')
     return found

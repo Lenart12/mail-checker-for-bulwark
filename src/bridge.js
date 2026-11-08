@@ -11,6 +11,7 @@
   const LOGIN_REFUSED = new Set([401, 402]);
   const STREAM_SILENCE_MS = 90_000; // Three missed 30s pings.
   const REQUEST_TIMEOUT_MS = 30_000;
+  const LOCK_WAIT_MS = 20_000; // Under REQUEST_TIMEOUT_MS, so a renewal still fits after giving up on the lock.
   const RECONNECT_DELAY_MS = 3000;
   const MAX_RECONNECT_DELAY_MS = 60_000;
   const MIN_RECHECK_GAP_MS = 6000; // Repeated refusals can get an address banned at the server.
@@ -80,14 +81,27 @@
   }
 
   // Refresh tokens rotate, and Stalwart can treat parallel renewals as a replay and revoke the login.
-  // Newer Bulwark versions take this same lock in their tabs. 1.20.0 doesn't, so there it only covers this frame.
+  // Bulwark's tabs take this same lock from 1.21.0. 1.20.0 doesn't, so there it only covers this frame.
   async function oauthHeader(account, force) {
     const lock = `bulwark-token-refresh:${account.cookieSlot}`;
     const held = await withLock(lock, { ifAvailable: true }, async (granted) => (
       granted ? tokenFromBulwark(account, force) : null
     ));
+    if (held) return held;
     // Another window was renewing, so its fresh token is in the cookie: never force after waiting.
-    return held ?? withLock(lock, {}, () => tokenFromBulwark(account, false));
+    // Like Bulwark, stop waiting for a window that hangs and go ahead, rather than stall every check.
+    return new Promise((resolve, reject) => {
+      let started = false;
+      const renew = () => {
+        if (started) return Promise.resolve();
+        started = true;
+        const renewal = tokenFromBulwark(account, false);
+        renewal.then(resolve, reject);
+        return renewal;
+      };
+      withLock(lock, {}, renew).catch(reject);
+      setTimeout(renew, LOCK_WAIT_MS);
+    });
   }
 
   async function authHeader(account, force) {
@@ -109,7 +123,9 @@
       // A tab may have renewed already: force only if the cookie still holds the refused token.
       const refused = watcher.auth;
       watcher.auth = await authHeader(watcher.account, false);
-      if (watcher.auth === refused) watcher.auth = await authHeader(watcher.account, true);
+      if (watcher.auth === refused && watcher.account.authMode === 'oauth') watcher.auth = await authHeader(watcher.account, true);
+      // The same credentials again would only add a refused login, and those can get an address banned.
+      if (watcher.auth === refused) throw new AuthError(res.status);
       res = await attempt();
     }
     if (LOGIN_REFUSED.has(res.status)) throw new AuthError(res.status);
@@ -135,6 +151,16 @@
 
   function isMuted(mutes, accountId, mailboxId) {
     return mutes?.mailboxes?.[`${accountId}/${mailboxId}`] ?? !!mutes?.accounts?.includes(accountId);
+  }
+
+  // Bulwark 1.21's app lock keeps the login, so the watcher goes on. 'locked', 'unlocked', or undefined when off.
+  // 'keyless' is unlocked as saved, but the page that took the PIN, which holds this lock, is gone.
+  async function appLockState() {
+    const file = JSON.parse(localStorage.getItem('bulwark-app-lock') || 'null');
+    if (file?.on !== true) return undefined;
+    if (file.locked !== false) return 'locked';
+    const { held } = await navigator.locks.query();
+    return held.some((lock) => lock.name === 'bulwark-app-lock-holder') ? 'unlocked' : 'keyless';
   }
 
   function summarize(email, account, accountId) {
@@ -181,6 +207,7 @@
       isActiveAccount,
       // An open tab follows Bulwark's own settings, so it stays quiet for mail only the 'always' rule lets through.
       tabMayAlert: isActiveAccount && bulwarkAlerts,
+      appLock: await appLockState(),
       // Chromium's background worker has no matchMedia, so this frame asks.
       reducedMotion: matchMedia('(prefers-reduced-motion: reduce)').matches,
       inboxUrl: `${base}/mail/folder/inbox?slot=${account.cookieSlot}&owner=${encodeURIComponent(accountId)}`,
@@ -479,6 +506,8 @@
     emailStates = saved.emailStates ?? {};
     window.addEventListener('storage', (event) => {
       if (event.key === 'account-registry') syncAccounts();
+      // Bulwark closes its own mail notifications when it locks.
+      if (event.key === 'bulwark-app-lock') appLockState().then((state) => state === 'locked' && send({ appLockedNow: true }));
     });
     window.addEventListener('message', (event) => {
       if (event.origin !== EXTENSION_ORIGIN) return;

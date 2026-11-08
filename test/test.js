@@ -13,6 +13,10 @@ function run({
   settings = {},
   inboxMail,
   lockBusy = false,
+  lockHangs = false,
+  basicWrong = false,
+  appLock,
+  appLockHolder = false,
   tokenExpired = false,
   streamHangs = false,
   streamCloses = false,
@@ -75,6 +79,7 @@ function run({
     }
     if (authMode === 'oauth' && init.headers?.Authorization !== validAuth) return json(401, {});
     if (basicRefused && init.headers?.Authorization?.startsWith('Basic')) return json(402, {});
+    if (basicWrong && init.headers?.Authorization?.startsWith('Basic')) return json(401, {});
     if (init.headers?.Authorization?.startsWith('Basic') && init.headers.Authorization !== `Basic ${Buffer.from(`u:${password}`).toString('base64')}`) return json(401, {});
     if (url.endsWith('/.well-known/jmap')) {
       return json(200, {
@@ -142,6 +147,7 @@ function run({
       cookieSlot: 3, username: 'v', serverUrl: 'https://jmap.test', authMode, rememberMe: true,
     }] : [])] } }),
     'settings-storage': JSON.stringify({ state: settings }),
+    ...(appLock ? { 'bulwark-app-lock': JSON.stringify(appLock) } : {}),
   };
   const context = {
     window: { parent: { postMessage: (message, target) => posted.push(`${message} ${target}`) }, addEventListener: (type, fn) => { listeners[type] = fn; } },
@@ -153,8 +159,10 @@ function run({
           assert.strictEqual(name, 'bulwark-token-refresh:2');
           const callback = rest.at(-1);
           if (rest[0].ifAvailable && lockBusy) return callback(null);
+          if (lockHangs) return new Promise(() => {});
           return callback({});
         },
+        query: async () => ({ held: appLockHolder ? [{ name: 'bulwark-app-lock-holder' }] : [] }),
       },
     },
     chrome: {
@@ -207,6 +215,10 @@ function run({
     listeners.storage({ key: 'account-registry' });
   };
   const changeRules = (newValue) => listeners.rules({ accountRules: { newValue } });
+  const lockApp = (file) => {
+    store['bulwark-app-lock'] = JSON.stringify(file);
+    listeners.storage({ key: 'bulwark-app-lock' });
+  };
   // The next call of this method fails: 'hang', an HTTP status, or a JMAP error type.
   const failNext = (method, outcome) => planned.push({ method, outcome });
   const endStream = () => pushChunk({ done: true });
@@ -224,6 +236,7 @@ function run({
     markRead,
     logInAgainWith,
     changeRules,
+    lockApp,
     failNext,
     endStream,
     unreadIds,
@@ -296,6 +309,43 @@ const mailMessages = (sent) => sent.filter((m) => m.mail);
   t = run({ authMode: 'oauth', inboxMail: [], tokenExpired: true, lockBusy: true });
   await sleep(20);
   assert.strictEqual(t.tokenRenewals(), 0, 'no force while another window renews');
+
+  // A window that hangs holding the lock only delays the renewal, as in Bulwark 1.21.
+  t = run({ authMode: 'oauth', inboxMail: [], tokenExpired: true, tabRenewed: true, lockBusy: true, lockHangs: true, timeScale: 0.0005 });
+  await sleep(40);
+  assert.ok(t.sent.some((m) => m.status === 'ok'), 'goes ahead after waiting on a hung lock');
+  assert.strictEqual(t.tokenRenewals(), 0, 'still no force after giving up on the lock');
+
+  // A refused password isn't sent again unchanged: each refusal counts toward a ban.
+  t = run({ authMode: 'basic', inboxMail: [], basicWrong: true });
+  await sleep(20);
+  assert.strictEqual(t.calls.filter((c) => c.url.endsWith('/.well-known/jmap')).length, 1, 'one refused login, not two');
+  assert.ok(t.sent.some((m) => m.status === 'logged-out'));
+
+  // Bulwark's app lock as it's saved: anything but a clear "unlocked" counts as locked, as in Bulwark.
+  // Unlocked counts as such while the page that took the PIN holds its lock, a tab or the overlay.
+  for (const [appLock, appLockHolder, state] of [
+    [undefined, false, undefined],
+    [{ on: true, locked: true }, true, 'locked'],
+    [{ on: true }, false, 'locked'],
+    [{ on: true, locked: false }, true, 'unlocked'],
+    [{ on: true, locked: false }, false, 'keyless'],
+    [{ on: false, locked: true }, false, undefined],
+  ]) {
+    t = run({ authMode: 'basic', inboxMail: ['new1'], appLock, appLockHolder });
+    await sleep(20);
+    t.push({ Email: 's2' });
+    await sleep(20);
+    assert.strictEqual(mailMessages(t.sent)[0].appLock, state, JSON.stringify([appLock, appLockHolder]));
+  }
+  t = run({ authMode: 'basic', inboxMail: [] });
+  await sleep(20);
+  t.lockApp({ on: true, locked: false });
+  await sleep(20);
+  assert.ok(!t.sent.some((m) => m.appLockedNow), 'unlocking clears nothing');
+  t.lockApp({ on: true, locked: true });
+  await sleep(20);
+  assert.ok(t.sent.some((m) => m.appLockedNow), 'locking clears notifications');
 
   // Connecting shows first, then the real count, even while the stream hasn't answered. Never 0.
   t = run({ authMode: 'basic', inboxMail: [], streamHangs: true });
@@ -829,19 +879,21 @@ const mailMessages = (sent) => sent.filter((m) => m.mail);
   assert.strictEqual(summary(from('Ana', 'Bob', 'Cid', 'Cid')), 'To: u\nFrom Cid, Bob and 1 other');
 
   // Accounts alerting together show every notification, with one sound and one wiggle.
-  const cues = { notifications: 0, sounds: 0, wiggles: 0, tabPlays: false, now: 100_000, cleared: [] };
+  const cues = { notifications: 0, sounds: 0, wiggles: 0, tabPlays: false, now: 100_000, cleared: [], tabs: [] };
   Object.assign(backgroundContext, {
     CUE_GAP_MS: 3000,
     Date: { now: () => cues.now },
     api: {
       storage: { local: { get: async () => ({ base: 'b' }), set: async () => {} } },
+      tabs: { query: async ({ url }) => (url === 'b/*' ? cues.tabs : []) },
       notifications: {
-        create() { cues.notifications++; },
+        create(id, options) { cues.notifications++; cues.title = options.title; },
         getAll: async () => ({ 'm1?slot=2&owner=a': true, 'inbox?slot=2&owner=a': true, 'm2?slot=3&owner=a': true }),
         clear(id) { cues.cleared.push(id); },
       },
     },
     getOptions: async () => ({ notificationContent: 'full', wiggle: true, volume: 50 }),
+    matchPattern: (base, path) => `${base}${path}`,
     iconUrl: async () => 'icon',
     wiggle() { cues.wiggles++; },
     tabPlaysSound: async () => cues.tabPlays,
@@ -864,6 +916,16 @@ const mailMessages = (sent) => sent.filter((m) => m.mail);
   cues.now += 3000;
   await backgroundContext.alertMail({ mail: [one], base: 'https://evil.test', sound: 's.mp3', inboxUrl: 'inbox' });
   assert.strictEqual(cues.soundUrl, 'b/notification/s.mp3', 'the sound comes from the saved address');
+  const titleWhen = async (appLock, tabs) => {
+    cues.tabs = tabs;
+    await backgroundContext.alertMail({ mail: [one], base: 'b', sound: 's.mp3', inboxUrl: 'inbox', appLock });
+    return cues.title;
+  };
+  assert.strictEqual(await titleWhen('locked', [{}]), 'New mail', 'nothing about the mail while Bulwark is locked');
+  assert.strictEqual(await titleWhen('unlocked', []), 'Ana', 'unlocked in the overlay, with no tab');
+  assert.strictEqual(await titleWhen('keyless', [{}]), 'Ana', 'the overlay that took the PIN closed, a tab still shows mail');
+  assert.strictEqual(await titleWhen('keyless', []), 'New mail', 'no page with the key and no tab, as after a restart');
+  assert.strictEqual(await titleWhen(undefined, []), 'Ana', 'no app lock');
 
   // An account with nothing unread loses only its own notifications; a loaded overlay clears them all.
   await backgroundContext.clearNotifications('?slot=2&owner=a');
