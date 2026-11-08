@@ -5,7 +5,7 @@
 [![Tests](https://github.com/Lenart12/mail-checker-for-bulwark/actions/workflows/test.yml/badge.svg)](https://github.com/Lenart12/mail-checker-for-bulwark/actions/workflows/test.yml)
 [![Latest release](https://img.shields.io/github/v/release/Lenart12/mail-checker-for-bulwark)](https://github.com/Lenart12/mail-checker-for-bulwark/releases/latest)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue)](LICENSE)
-![Tested with Bulwark 1.20.0](https://img.shields.io/badge/tested%20with-Bulwark%201.20.0-informational)
+![Tested with Bulwark 1.21.0](https://img.shields.io/badge/tested%20with-Bulwark%201.21.0-informational)
 
 New mail notifications and a quick mail overlay for [Bulwark](https://github.com/bulwarkmail/webmail) webmail, for Firefox and Chromium browsers. Compared with Bulwark's own push notifications, it needs no push relay, and adds an unread count on the toolbar, rules for each account and pausing. Unofficial: not made by the Bulwark project.
 
@@ -72,7 +72,7 @@ The extension sends its own notifications, separately from Bulwark. If you've al
 
 ## Limits
 
-- It relies on internal Bulwark details, so a Bulwark update can break it. Tested with Bulwark 1.20.0.
+- It relies on internal Bulwark details, so a Bulwark update can break it. Tested with Bulwark 1.21.0.
 - Bulwark plugins that use their own frames won't load in the overlay.
 - With Bulwark's Offline mode on, mail can't show in the overlay, because its service worker keeps the headers that stop framing. The overlay offers **Open in a tab** instead.
 - Mail that arrived while the browser was closed alerts at the next start, unless you've been away longer than your server keeps its change history. The unread count still includes it.
