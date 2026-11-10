@@ -5,11 +5,16 @@ const WATCHER_PATH = '/api/version';
 const BRIDGE_SILENCE_MS = 150_000; // Two and a half missed HEARTBEAT_MS beats from bridge.js.
 const FIRST_BEAT_MS = 30_000; // The bridge beats as soon as it loads, so this much silence means it never ran.
 const BRIDGE_CHECK_MS = 10_000;
+// Timers stop while the computer sleeps but Date.now() doesn't, so a check this late means it slept.
+// Well over a minute, because Chromium may hold a hidden page's timers to one wake-up a minute.
+const SLEPT_MS = 120_000;
 
 let watcherFrame;
 let watcherBase;
 let beatDeadline = 0;
 let bridgeSilent = false; // True once a frame's heartbeat has been missed, until the next one.
+let bridgeStarted = false; // True once the loaded frame has beaten. It beats before connecting anything.
+let lastCheck = Date.now();
 
 function sendStatus(status) {
   const message = { status };
@@ -21,6 +26,7 @@ function loadFrame(status, waitMs) {
   sendStatus(status);
   // Any small page on Bulwark's origin would do: the bridge only needs the origin and the frame.
   watcherFrame.src = `${watcherBase}${WATCHER_PATH}`;
+  bridgeStarted = false;
   beatDeadline = Date.now() + waitMs;
 }
 
@@ -45,10 +51,33 @@ window.addEventListener('message', (event) => {
   if (event.data !== 'bridge-alive') return;
   beatDeadline = Date.now() + BRIDGE_SILENCE_MS;
   bridgeSilent = false;
+  bridgeStarted = true;
 });
+
+// Woken from sleep, or the network came back: streams may be dead without knowing it. A frame that
+// never started loads again; a running bridge only reconnects, so a token renewal in flight isn't cut off.
+function resume() {
+  lastCheck = Date.now();
+  if (!watcherFrame) return;
+  if (!bridgeStarted) {
+    bridgeSilent = false;
+    loadFrame('connecting', FIRST_BEAT_MS);
+    return;
+  }
+  // The time asleep isn't a missed beat.
+  beatDeadline = Date.now() + BRIDGE_SILENCE_MS;
+  commandWatcher('reconnect');
+}
+
+window.addEventListener('online', resume);
 
 // The frame stays on an error page if the server was down when it loaded.
 setInterval(() => {
+  if (Date.now() - lastCheck > SLEPT_MS) {
+    resume();
+    return;
+  }
+  lastCheck = Date.now();
   if (!watcherFrame || Date.now() < beatDeadline) return;
   loadFrame('error', BRIDGE_SILENCE_MS);
   bridgeSilent = true;

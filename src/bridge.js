@@ -389,6 +389,7 @@
 
   async function watch(watcher) {
     while (!watcher.stopped) {
+      watcher.reconnectNow = false;
       try {
         await connect(watcher);
       } catch (error) {
@@ -397,6 +398,7 @@
       // After a clean end too: a stream that closes at once would otherwise reconnect every few seconds, all day.
       watcher.delay = Math.min(watcher.delay * 2, MAX_RECONNECT_DELAY_MS);
       if (watcher.stopped) return;
+      if (watcher.reconnectNow) continue;
       await Promise.race([sleep(watcher.delay), new Promise((resolve) => { watcher.wake = resolve; })]);
       watcher.wake = null;
     }
@@ -499,6 +501,17 @@
     runCommand('refresh', notJustTried().filter((w) => w.problem));
   }
 
+  // The computer slept or the network changed, so an open stream may be dead without knowing it. A connection
+  // still being set up is left to finish: cutting off a token renewal could lose the new refresh token.
+  function reconnect() {
+    for (const watcher of notJustTried()) {
+      watcher.delay = RECONNECT_DELAY_MS;
+      watcher.reconnectNow = true;
+      watcher.cancel?.();
+      watcher.wake?.();
+    }
+  }
+
   // Scripts match every port of the host, because match patterns can't name one. Only the saved address counts.
   api.storage.local.get(['base', 'accountRules', 'emailStates']).then((saved) => {
     if (!location.href.startsWith(`${saved.base}/api/version`)) return;
@@ -511,9 +524,10 @@
     });
     window.addEventListener('message', (event) => {
       if (event.origin !== EXTENSION_ORIGIN) return;
-      const command = /^bridge-(refresh|mark-read|check|recheck)$/.exec(event.data)?.[1];
+      const command = /^bridge-(refresh|mark-read|check|recheck|reconnect)$/.exec(event.data)?.[1];
       if (command === 'check') checkWorking();
       else if (command === 'recheck') recheckFailing();
+      else if (command === 'reconnect') reconnect();
       else if (command) runCommand(command);
     });
     api.storage.onChanged.addListener((changes) => {

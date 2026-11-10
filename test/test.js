@@ -207,6 +207,7 @@ function run({
   const refresh = () => listeners.message({ data: 'bridge-refresh', origin: 'moz-extension://ext' });
   const check = () => listeners.message({ data: 'bridge-check', origin: 'moz-extension://ext' });
   const recheck = () => listeners.message({ data: 'bridge-recheck', origin: 'moz-extension://ext' });
+  const reconnect = () => listeners.message({ data: 'bridge-reconnect', origin: 'moz-extension://ext' });
   const markRead = (origin = 'moz-extension://ext') => listeners.message({ data: 'bridge-mark-read', origin });
   const logInAgainWith = (mode) => {
     store['account-registry'] = JSON.stringify({ state: { accounts: [{
@@ -233,6 +234,7 @@ function run({
     refresh,
     check,
     recheck,
+    reconnect,
     markRead,
     logInAgainWith,
     changeRules,
@@ -437,6 +439,29 @@ const mailMessages = (sent) => sent.filter((m) => m.mail);
   assert.strictEqual(lastStatus(t), 'error');
   t.advance(6000);
   t.recheck();
+  await sleep(20);
+  assert.strictEqual(lastStatus(t), 'ok');
+
+  // Waking from sleep opens a new stream at once, without the reconnect delay, but not too often.
+  const sessionReads = (t) => t.calls.filter((c) => c.url.endsWith('/.well-known/jmap')).length;
+  t = run({ authMode: 'basic', inboxMail: [], timeScale: 10 });
+  await sleep(20);
+  t.reconnect();
+  await sleep(20);
+  assert.strictEqual(sessionReads(t), 1, 'too soon after connecting');
+  t.advance(6000);
+  t.reconnect();
+  await sleep(20);
+  assert.strictEqual(sessionReads(t), 2);
+  assert.strictEqual(t.calls.filter((c) => c.url.includes('/events')).length, 2);
+  assert.strictEqual(lastStatus(t), 'ok');
+
+  // A login waiting out a failure tries again at once too.
+  t = run({ authMode: 'basic', inboxMail: [], timeScale: 10 });
+  t.failNext('Mailbox/get', 500);
+  await sleep(20);
+  t.advance(6000);
+  t.reconnect();
   await sleep(20);
   assert.strictEqual(lastStatus(t), 'ok');
 
@@ -1412,7 +1437,7 @@ const mailMessages = (sent) => sent.filter((m) => m.mail);
   const SILENCE = 150_000;
   const openHost = () => {
     let now = 0;
-    const host = { loads: 0, commands: [], statuses: [] };
+    const host = { loads: 0, commands: [], statuses: [], on: {} };
     const context = {
       browser: { runtime: { onMessage: { addListener: (listener) => { host.message = listener; } } } },
       Date: { now: () => now },
@@ -1429,15 +1454,23 @@ const mailMessages = (sent) => sent.filter((m) => m.mail);
       setInterval: (work) => { host.check = work; },
       URL,
       URLSearchParams,
-      window: { addEventListener: (type, listener) => { host.windowMessage = listener; } },
+      window: { addEventListener: (type, listener) => { host.on[type] = listener; } },
     };
     context.globalThis = context;
     vm.runInNewContext(fs.readFileSync(`${__dirname}/../src/host.js`, 'utf8'), context);
     host.load = (base = 'https://mail.test/webmail', again = false) => vm.runInNewContext(`loadWatcher("${base}", ${again})`, context);
+    // The interval runs every 10s while awake.
     host.after = (ms) => {
+      for (; ms > 0; ms -= 10_000) {
+        now += Math.min(ms, 10_000);
+        host.check();
+      }
+    };
+    host.sleep = (ms) => {
       now += ms;
       host.check();
     };
+    host.windowMessage = (event) => host.on.message(event);
     host.load();
     return host;
   };
@@ -1498,6 +1531,36 @@ const mailMessages = (sent) => sent.filter((m) => m.mail);
   host.message({ overlayLoad: 'ok' });
   assert.deepStrictEqual(host.commands, ['bridge-recheck'], 'a running bridge checks for itself');
   assert.strictEqual(host.loads, 4);
+
+  // Sleep isn't a missed beat: a running bridge reconnects its streams and keeps its frame.
+  host = openHost();
+  host.windowMessage({ data: 'bridge-alive' });
+  host.statuses.length = 0;
+  host.sleep(3_600_000);
+  assert.deepStrictEqual(host.commands, ['bridge-reconnect']);
+  assert.strictEqual(host.loads, 1);
+  assert.deepStrictEqual(host.statuses, []);
+  host.after(SILENCE - 1);
+  assert.strictEqual(host.loads, 1, 'the wait for a beat starts again');
+  host.after(1);
+  assert.strictEqual(host.loads, 2);
+
+  // A frame that never started, such as an error page from loading while offline, loads again.
+  host = openHost();
+  host.after(10_000);
+  host.sleep(3_600_000);
+  assert.strictEqual(host.loads, 2);
+  assert.deepStrictEqual(host.statuses, ['connecting', 'connecting']);
+  assert.deepStrictEqual(host.commands, []);
+
+  // The network coming back does the same.
+  host = openHost();
+  host.windowMessage({ data: 'bridge-alive' });
+  host.on.online();
+  assert.deepStrictEqual(host.commands, ['bridge-reconnect']);
+  host = openHost();
+  host.on.online();
+  assert.strictEqual(host.loads, 2);
 
   // A new address starts clean, even if the old frame had gone silent.
   host = openHost();
