@@ -215,6 +215,14 @@ function run({
     }] } });
     listeners.storage({ key: 'account-registry' });
   };
+  // Bulwark stamps lastLoginAt on each accepted login, here with the password that was refused fixed.
+  const logInAgain = () => {
+    basicWrong = false;
+    const registry = JSON.parse(store['account-registry']);
+    registry.state.accounts[0].lastLoginAt = 1;
+    store['account-registry'] = JSON.stringify(registry);
+    listeners.storage({ key: 'account-registry' });
+  };
   const changeRules = (newValue) => listeners.rules({ accountRules: { newValue } });
   const lockApp = (file) => {
     store['bulwark-app-lock'] = JSON.stringify(file);
@@ -237,6 +245,7 @@ function run({
     reconnect,
     markRead,
     logInAgainWith,
+    logInAgain,
     changeRules,
     lockApp,
     failNext,
@@ -323,6 +332,20 @@ const mailMessages = (sent) => sent.filter((m) => m.mail);
   await sleep(20);
   assert.strictEqual(t.calls.filter((c) => c.url.endsWith('/.well-known/jmap')).length, 1, 'one refused login, not two');
   assert.ok(t.sent.some((m) => m.status === 'logged-out'));
+
+  // A refused login backs off to 15 minutes, as Bulwark 1.22.2 does, and comes back as soon as Bulwark logs in again.
+  t = run({ authMode: 'basic', inboxMail: [], basicWrong: true, timeScale: 0.001 });
+  await sleep(1500); // About 25 minutes. Stopping at a minute would have refused about 28 times.
+  const refusals = t.calls.filter((c) => c.url.endsWith('/.well-known/jmap')).length;
+  assert.ok(refusals <= 10, `${refusals} refused logins`);
+  t.advance(6000);
+  t.reconnect();
+  t.recheck();
+  await sleep(20);
+  assert.ok(t.calls.filter((c) => c.url.endsWith('/.well-known/jmap')).length <= refusals + 1, 'a new network or an overlay open restarts no run of refusals');
+  t.logInAgain();
+  await sleep(20);
+  assert.strictEqual(t.sent.filter((m) => m.status).at(-1).status, 'ok', 'logging in again wakes it');
 
   // Bulwark's app lock as it's saved: anything but a clear "unlocked" counts as locked, as in Bulwark.
   // Unlocked counts as such while the page that took the PIN holds its lock, a tab or the overlay.

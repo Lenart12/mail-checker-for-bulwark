@@ -14,6 +14,8 @@
   const LOCK_WAIT_MS = 20_000; // Under REQUEST_TIMEOUT_MS, so a renewal still fits after giving up on the lock.
   const RECONNECT_DELAY_MS = 3000;
   const MAX_RECONNECT_DELAY_MS = 60_000;
+  // A refused login stays refused until someone logs in again, which syncAccounts notices. Bulwark 1.22.2 holds as long.
+  const MAX_REFUSED_DELAY_MS = 15 * 60_000;
   const MIN_RECHECK_GAP_MS = 6000; // Repeated refusals can get an address banned at the server.
   const HEARTBEAT_MS = 60_000;
   const DEFAULT_RULES = { notify: 'unmuted', badge: 'always' };
@@ -396,7 +398,7 @@
         fail(watcher, error);
       }
       // After a clean end too: a stream that closes at once would otherwise reconnect every few seconds, all day.
-      watcher.delay = Math.min(watcher.delay * 2, MAX_RECONNECT_DELAY_MS);
+      watcher.delay = Math.min(watcher.delay * 2, watcher.problem === 'logged-out' ? MAX_REFUSED_DELAY_MS : MAX_RECONNECT_DELAY_MS);
       if (watcher.stopped) return;
       if (watcher.reconnectNow) continue;
       await Promise.race([sleep(watcher.delay), new Promise((resolve) => { watcher.wake = resolve; })]);
@@ -455,7 +457,17 @@
     }
     for (const account of accounts) {
       const key = keyOf(account);
-      if (watchers.has(key)) continue;
+      const known = watchers.get(key);
+      if (known) {
+        // Bulwark stamps every login and restore that the server accepted, so a refused one may work now.
+        const loggedIn = known.account.lastLoginAt !== account.lastLoginAt;
+        known.account = account;
+        if (loggedIn && known.problem === 'logged-out' && known.wake) {
+          known.delay = RECONNECT_DELAY_MS;
+          known.wake();
+        }
+        continue;
+      }
       const watcher = { account, key, delay: RECONNECT_DELAY_MS };
       watchers.set(key, watcher);
       watch(watcher);
@@ -478,7 +490,8 @@
       watcher.lastAttempt = Date.now();
       // Waiting to reconnect: its old connection has no stream, so a check on it could show ok with no push.
       if (command === 'refresh' && watcher.wake) {
-        watcher.delay = RECONNECT_DELAY_MS;
+        // A refused login keeps its long wait, or each overlay open would start a run of refusals.
+        if (watcher.problem !== 'logged-out') watcher.delay = RECONNECT_DELAY_MS;
         watcher.wake();
         continue;
       }
@@ -504,7 +517,8 @@
   // The computer slept or the network changed, so an open stream may be dead without knowing it. A connection
   // still being set up is left to finish: cutting off a token renewal could lose the new refresh token.
   function reconnect() {
-    for (const watcher of notJustTried()) {
+    // A refused login has no stream, and a new network won't change the server's answer.
+    for (const watcher of notJustTried().filter((w) => w.problem !== 'logged-out')) {
       watcher.delay = RECONNECT_DELAY_MS;
       watcher.reconnectNow = true;
       watcher.cancel?.();
